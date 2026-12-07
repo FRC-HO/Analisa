@@ -987,7 +987,7 @@ F|5900000|5350000|4950000</textarea>
           <div id="gl2_kpiAllRows" class="val">0</div>
         </div>
         <div class="kpi">
-          <div class="label">Pasangan Jurnal Pembalik Terdeteksi</div>
+          <div class="label">Baris Jurnal Pembalik Terdeteksi</div>
           <div id="gl2_kpiRevRows" class="val">0</div>
         </div>
         <div class="kpi">
@@ -1025,6 +1025,10 @@ F|5900000|5350000|4950000</textarea>
               <option value="AKTIF">Aktif (Bukan Pembalik)</option>
               <option value="PEMBALIK">Jurnal Pembalik</option>
             </select>
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:#374151;background:#f8fafc;border:1px solid #e5e7eb;padding:5px 9px;border-radius:7px;" title="Batas selisih nominal antara jurnal Debit dan Credit pembalik">
+              <span>Toleransi Selisih Pembalik (%):</span>
+              <input id="gl2_tolerancePct" type="number" min="0" max="100" step="1" value="15" style="width:62px;padding:3px 6px;text-align:center;" />
+            </label>
             <input id="gl2_searchBox" type="text" placeholder="Cari GLDESC / toko / NIK..." />
           </div>
           <div class="small-muted" id="gl2_previewInfo">Menampilkan 0 baris</div>
@@ -2157,7 +2161,13 @@ F|5900000|5350000|4950000</textarea>
 
       function parseNum(val) {
         if (val === null || val === undefined) return 0;
-        const cleaned = String(val).trim().replace(/,/g, '').replace(/\s+/g, '');
+        if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+        const cleaned = String(val)
+          .replace(/\u00a0/g, ' ')
+          .trim()
+          .replace(/^"|"$/g, '')
+          .replace(/,/g, '')
+          .replace(/\s+/g, '');
         if (!cleaned || cleaned === '-') return 0;
         const n = Number(cleaned);
         return Number.isFinite(n) ? n : 0;
@@ -2168,29 +2178,123 @@ F|5900000|5350000|4950000</textarea>
       }
 
       function detectDelimiter(text) {
-        const firstLine = (text.split(/\r?\n/).find(l => l.trim().length > 0) || '');
-        const pipes = (firstLine.match(/\|/g) || []).length;
-        const commas = (firstLine.match(/,/g) || []).length;
-        const semis = (firstLine.match(/;/g) || []).length;
+        const sampleLines = text
+          .split(/\r?\n/)
+          .map(l => l.trim())
+          .filter(l => l.length > 0)
+          .slice(0, 5);
+        const target = sampleLines.find(l => /ACCTDR|ACCTCR|GLDESC|SEGMENT5/i.test(l)) || sampleLines[0] || '';
+        const pipes = (target.match(/\|/g) || []).length;
+        const commas = (target.match(/,/g) || []).length;
+        const semis = (target.match(/;/g) || []).length;
         if (pipes >= commas && pipes >= semis && pipes > 0) return '|';
         if (semis > commas) return ';';
         return ',';
       }
 
-      function parseDelimitedText(text, delim) {
-        const lines = text.split(/\r?\n/).filter(l => l.trim().length > 0);
-        if (lines.length === 0) return { headers: [], rows: [] };
-        const headers = lines[0].split(delim).map(h => h.trim());
+      function parseCsvProper(text, delim) {
+        const cleanText = String(text || '').replace(/^\uFEFF/, '');
         const rows = [];
-        for (let i = 1; i < lines.length; i++) {
-          const parts = lines[i].split(delim);
+        let currentRow = [];
+        let currentField = '';
+        let inQuotes = false;
+
+        for (let i = 0; i < cleanText.length; i++) {
+          const ch = cleanText[i];
+          const next = cleanText[i + 1];
+
+          if (inQuotes) {
+            if (ch === '"' && next === '"') {
+              currentField += '"';
+              i++;
+            } else if (ch === '"') {
+              inQuotes = false;
+            } else {
+              currentField += ch;
+            }
+          } else {
+            if (ch === '"') {
+              inQuotes = true;
+            } else if (ch === delim) {
+              currentRow.push(currentField.trim());
+              currentField = '';
+            } else if (ch === '\n') {
+              currentRow.push(currentField.trim());
+              if (currentRow.some(cell => cell !== '')) {
+                rows.push(currentRow);
+              }
+              currentRow = [];
+              currentField = '';
+            } else if (ch === '\r') {
+              if (next === '\n') {
+                i++;
+              }
+              currentRow.push(currentField.trim());
+              if (currentRow.some(cell => cell !== '')) {
+                rows.push(currentRow);
+              }
+              currentRow = [];
+              currentField = '';
+            } else {
+              currentField += ch;
+            }
+          }
+        }
+
+        if (currentField.length > 0 || currentRow.length > 0) {
+          currentRow.push(currentField.trim());
+          if (currentRow.some(cell => cell !== '')) {
+            rows.push(currentRow);
+          }
+        }
+
+        if (rows.length === 0) return { headers: [], rows: [] };
+
+        let headerIdx = 0;
+        for (let i = 0; i < Math.min(10, rows.length); i++) {
+          const upperCells = rows[i].map(c => c.toUpperCase());
+          if (upperCells.includes('GLDESC') || upperCells.includes('ACCTDR') || upperCells.includes('SEGMENT5')) {
+            headerIdx = i;
+            break;
+          }
+        }
+
+        const headers = rows[headerIdx].map(h => h.trim());
+        const normalizedHeaderIndex = new Map();
+        headers.forEach((h, idx) => {
+          const key = h.toUpperCase().replace(/[^A-Z0-9]/g, '');
+          if (key && !normalizedHeaderIndex.has(key)) {
+            normalizedHeaderIndex.set(key, idx);
+          }
+        });
+
+        const parsedRows = [];
+        for (let r = headerIdx + 1; r < rows.length; r++) {
+          const parts = rows[r];
           const obj = {};
           headers.forEach((h, idx) => {
             obj[h] = (parts[idx] ?? '').trim();
           });
-          rows.push(obj);
+
+          const getByNorm = (candidates) => {
+            for (const cand of candidates) {
+              const idx = normalizedHeaderIndex.get(cand);
+              if (idx !== undefined) {
+                return (parts[idx] ?? '').trim();
+              }
+            }
+            return '';
+          };
+
+          obj.__GLDESC = getByNorm(['GLDESC', 'DESCRIPTION', 'DESC', 'KETERANGAN']);
+          obj.__ACCTDR = getByNorm(['ACCTDR', 'DEBIT', 'DR', 'ACCOUNTDR']);
+          obj.__ACCTCR = getByNorm(['ACCTCR', 'CREDIT', 'CR', 'ACCOUNTCR']);
+          obj.__SEGMENT5 = getByNorm(['SEGMENT5', 'SEG5', 'TOKO', 'KODETOKO']);
+
+          parsedRows.push(obj);
         }
-        return { headers, rows };
+
+        return { headers, rows: parsedRows };
       }
 
       function extractCabangFromFilename(filename) {
@@ -2212,7 +2316,11 @@ F|5900000|5350000|4950000</textarea>
           s.includes('PEMENUHAN DARI KARYAWAN') ||
           s.includes('BA PEMBEBANAN KARYAWAN') ||
           s.includes('BEBAN KARYAWAN PENDAMPING TOKO') ||
-          s.includes('LMB KOREKSI BEBAN GAJI');
+          s.includes('LMB KOREKSI BEBAN GAJI') ||
+          s.includes('UPAH') ||
+          s.includes('SALARY') ||
+          s.includes('SALARI') ||
+          s.includes('HONOR');
 
         if (!hasPenginapan && isGajiPattern) return 'GAJI';
         if (hasPenginapan) return 'BUKAN GAJI (EVENT/AKOMODASI)';
@@ -2238,14 +2346,29 @@ F|5900000|5350000|4950000</textarea>
         return '';
       }
 
-      function computeQtyOrang(category, desc, seg5, acctdr) {
-        if (category !== 'GAJI') return '';
+      function extractExplicitPeopleCount(desc) {
         const s = String(desc || '').toUpperCase();
-
         const mOrang = s.match(/\b(\d+)\s*(?:ORANG|ORG|KARYAWAN)\b/);
         if (mOrang) {
           const q = parseInt(mOrang[1], 10);
           if (q > 0) return q;
+        }
+        return null;
+      }
+
+      function hasReversalKeyword(desc) {
+        const s = String(desc || '').toUpperCase();
+        return /\b(?:REVERSE|ACCREUD|ACCRUED|PEMBALIK|REVERSAL|KOREKSI|BATAL)\b/.test(s);
+      }
+
+      function computeQtyOrang(category, desc, seg5, acctdr, acctcr, isReversal) {
+        if (isReversal || acctcr > 0 || acctdr <= 0) return '';
+        if (category !== 'GAJI') return '';
+        const s = String(desc || '').toUpperCase();
+
+        const explicitQty = extractExplicitPeopleCount(s);
+        if (explicitQty !== null) {
+          return explicitQty;
         }
 
         if (/\bNIK\b|\bA\/N\b/.test(s)) {
@@ -2267,36 +2390,113 @@ F|5900000|5350000|4950000</textarea>
         return 1;
       }
 
+      function getToleranceRatio() {
+        const el = document.getElementById('gl2_tolerancePct');
+        const val = el ? Number(el.value) : 15;
+        if (!Number.isFinite(val) || val < 0) return 0.15;
+        return Math.min(100, val) / 100;
+      }
+
       function markReversals(rows) {
-        rows.forEach(r => { r.isReversal = false; });
+        const tolRatio = getToleranceRatio();
+        const pairedDebit = new Set();
+        const pairedCredit = new Set();
 
-        const drBuckets = new Map();
-        const crBuckets = new Map();
+        rows.forEach(r => {
+          const isReversalRow = r.acctcr > 0 || r.acctdr < 0 || hasReversalKeyword(r.gldesc);
+          r.isReversal = isReversalRow;
+          r.reversalNote = isReversalRow ? 'Kredit / Jurnal Pembalik' : '';
+        });
 
-        rows.forEach((r, idx) => {
-          const keyBase = `${r.cabang}||${String(r.raw['SEGMENT5'] || '').trim().toUpperCase()}`;
-          if (r.acctdr > 0) {
-            const k = `${keyBase}||${r.acctdr.toFixed(2)}`;
-            if (!drBuckets.has(k)) drBuckets.set(k, []);
-            drBuckets.get(k).push(idx);
-          } else if (r.acctdr < 0) {
-            const k = `${keyBase}||${Math.abs(r.acctdr).toFixed(2)}`;
-            if (!crBuckets.has(k)) crBuckets.set(k, []);
-            crBuckets.get(k).push(idx);
-          }
-          if (r.acctcr > 0) {
-            const k = `${keyBase}||${r.acctcr.toFixed(2)}`;
-            if (!crBuckets.has(k)) crBuckets.set(k, []);
-            crBuckets.get(k).push(idx);
+        const getCreditAmount = (r) => (r.acctcr > 0 ? r.acctcr : (r.acctdr < 0 ? Math.abs(r.acctdr) : 0));
+        const getSeg5Key = (r) => String(r.seg5 || '').trim().toUpperCase();
+
+        rows.forEach((crRow, crIdx) => {
+          const crAmt = getCreditAmount(crRow);
+          if (crAmt <= 0 || pairedCredit.has(crIdx)) return;
+
+          const crSeg5 = getSeg5Key(crRow);
+          let bestDrIdx = -1;
+
+          rows.forEach((drRow, drIdx) => {
+            if (pairedDebit.has(drIdx) || drRow.acctdr <= 0 || drRow.acctcr > 0) return;
+            if (drRow.cabang !== crRow.cabang || getSeg5Key(drRow) !== crSeg5) return;
+            if (Math.abs(drRow.acctdr - crAmt) <= 0.01) {
+              if (bestDrIdx === -1) bestDrIdx = drIdx;
+            }
+          });
+
+          if (bestDrIdx !== -1) {
+            pairedCredit.add(crIdx);
+            pairedDebit.add(bestDrIdx);
+            rows[bestDrIdx].isReversal = true;
+            rows[bestDrIdx].reversalNote = 'Dibalik (Nominal Sama)';
           }
         });
 
-        drBuckets.forEach((drIndices, key) => {
-          const crIndices = crBuckets.get(key) || [];
-          const pairs = Math.min(drIndices.length, crIndices.length);
-          for (let i = 0; i < pairs; i++) {
-            rows[drIndices[i]].isReversal = true;
-            rows[crIndices[i]].isReversal = true;
+        rows.forEach((crRow, crIdx) => {
+          const crAmt = getCreditAmount(crRow);
+          if (crAmt <= 0 || pairedCredit.has(crIdx)) return;
+
+          const crPeople = extractExplicitPeopleCount(crRow.gldesc);
+          if (crPeople === null) return;
+
+          const crSeg5 = getSeg5Key(crRow);
+          let bestDrIdx = -1;
+          let bestDiff = Infinity;
+
+          rows.forEach((drRow, drIdx) => {
+            if (pairedDebit.has(drIdx) || drRow.isReversal || drRow.acctdr <= 0 || drRow.acctcr > 0) return;
+            if (drRow.cabang !== crRow.cabang || getSeg5Key(drRow) !== crSeg5) return;
+
+            const drPeople = extractExplicitPeopleCount(drRow.gldesc);
+            if (drPeople !== crPeople) return;
+
+            const diff = Math.abs(drRow.acctdr - crAmt);
+            const relDiff = diff / Math.max(drRow.acctdr, crAmt);
+            if (relDiff <= tolRatio && diff < bestDiff) {
+              bestDiff = diff;
+              bestDrIdx = drIdx;
+            }
+          });
+
+          if (bestDrIdx !== -1) {
+            pairedCredit.add(crIdx);
+            pairedDebit.add(bestDrIdx);
+            rows[bestDrIdx].isReversal = true;
+            rows[bestDrIdx].reversalNote = `Dibalik (${crPeople} org, selisih toleransi)`;
+          }
+        });
+
+        rows.forEach((crRow, crIdx) => {
+          const crAmt = getCreditAmount(crRow);
+          if (crAmt <= 0 || pairedCredit.has(crIdx)) return;
+
+          const crPeople = extractExplicitPeopleCount(crRow.gldesc);
+          if (crPeople !== null) return;
+
+          const crSeg5 = getSeg5Key(crRow);
+          let bestDrIdx = -1;
+          let bestDiff = Infinity;
+
+          rows.forEach((drRow, drIdx) => {
+            if (pairedDebit.has(drIdx) || drRow.isReversal || drRow.acctdr <= 0 || drRow.acctcr > 0) return;
+            if (drRow.cabang !== crRow.cabang || getSeg5Key(drRow) !== crSeg5) return;
+            if (drRow.kategori !== crRow.kategori) return;
+
+            const diff = Math.abs(drRow.acctdr - crAmt);
+            const relDiff = diff / Math.max(drRow.acctdr, crAmt);
+            if (relDiff <= tolRatio && diff < bestDiff) {
+              bestDiff = diff;
+              bestDrIdx = drIdx;
+            }
+          });
+
+          if (bestDrIdx !== -1) {
+            pairedCredit.add(crIdx);
+            pairedDebit.add(bestDrIdx);
+            rows[bestDrIdx].isReversal = true;
+            rows[bestDrIdx].reversalNote = 'Dibalik (Selisih Toleransi)';
           }
         });
       }
@@ -2305,12 +2505,11 @@ F|5900000|5350000|4950000</textarea>
         const merged = [];
         state.csvFiles.forEach(fileObj => {
           fileObj.rows.forEach((rawRow, i) => {
-            const acctdr = parseNum(rawRow['ACCTDR']);
-            const acctcr = parseNum(rawRow['ACCTCR']);
-            const gldesc = rawRow['GLDESC'] ?? '';
-            const seg5 = rawRow['SEGMENT5'] ?? '';
+            const acctdr = parseNum(rawRow.__ACCTDR ?? rawRow['ACCTDR']);
+            const acctcr = parseNum(rawRow.__ACCTCR ?? rawRow['ACCTCR']);
+            const gldesc = rawRow.__GLDESC ?? rawRow['GLDESC'] ?? '';
+            const seg5 = rawRow.__SEGMENT5 ?? rawRow['SEGMENT5'] ?? '';
             const kategori = classifyDesc(gldesc);
-            const qtyOrang = computeQtyOrang(kategori, gldesc, seg5, acctdr);
 
             merged.push({
               id: `${fileObj.name}__${i}`,
@@ -2319,16 +2518,23 @@ F|5900000|5350000|4950000</textarea>
               headers: fileObj.headers,
               raw: rawRow,
               gldesc,
+              seg5,
               acctdr,
               acctcr,
               kategori,
-              qtyOrang,
-              isReversal: false
+              qtyOrang: '',
+              isReversal: false,
+              reversalNote: ''
             });
           });
         });
 
         markReversals(merged);
+
+        merged.forEach(r => {
+          r.qtyOrang = computeQtyOrang(r.kategori, r.gldesc, r.seg5, r.acctdr, r.acctcr, r.isReversal);
+        });
+
         state.allRows = merged;
         document.getElementById('gl2_btnClearCsv').disabled = state.csvFiles.length === 0;
         populateCabangFilter();
@@ -2353,7 +2559,7 @@ F|5900000|5350000|4950000</textarea>
 
       function renderAll() {
         const revCount = state.allRows.filter(r => r.isReversal).length;
-        const cleanGaji = state.allRows.filter(r => r.kategori === 'GAJI' && !r.isReversal);
+        const cleanGaji = state.allRows.filter(r => r.kategori === 'GAJI' && !r.isReversal && r.acctdr > 0 && r.acctcr <= 0);
         const gajiQtySum = cleanGaji.reduce((acc, r) => acc + (parseNum(r.qtyOrang) || 0), 0);
         const gajiDrSum = cleanGaji.reduce((acc, r) => acc + r.acctdr, 0);
 
@@ -2375,7 +2581,7 @@ F|5900000|5350000|4950000</textarea>
           if (fJurnal === 'AKTIF' && r.isReversal) return false;
           if (fJurnal === 'PEMBALIK' && !r.isReversal) return false;
           if (q) {
-            const hay = `${r.cabang} ${r.gldesc} ${r.raw['SEGMENT5'] || ''} ${r.sumberFile}`.toLowerCase();
+            const hay = `${r.cabang} ${r.gldesc} ${r.seg5 || ''} ${r.sumberFile}`.toLowerCase();
             if (!hay.includes(q)) return false;
           }
           return true;
@@ -2393,16 +2599,17 @@ F|5900000|5350000|4950000</textarea>
 
         tbody.innerHTML = slice.map(r => {
           const statusBadge = r.isReversal
-            ? '<span class="badge b-rev">PEMBALIK</span>'
+            ? `<span class="badge b-rev" title="${(r.reversalNote || 'Jurnal Pembalik').replace(/"/g, '&quot;')}">PEMBALIK</span>`
             : '<span class="badge b-other">AKTIF</span>';
 
           const catOptions = CATEGORIES.map(c =>
             `<option value="${c}" ${r.kategori === c ? 'selected' : ''}>${c}</option>`
           ).join('');
 
-          const qtyCell = r.kategori === 'GAJI'
+          const isEditableGaji = r.kategori === 'GAJI' && !r.isReversal && r.acctdr > 0 && r.acctcr <= 0;
+          const qtyCell = isEditableGaji
             ? `<input type="number" min="0" step="1" value="${r.qtyOrang === '' ? '' : r.qtyOrang}" data-id="${r.id}" class="qty-input" style="width:68px;text-align:center;" />`
-            : `<span class="small-muted">-</span>`;
+            : `<span class="small-muted" title="${r.isReversal ? 'Tidak dihitung karena jurnal pembalik / kredit' : ''}">-</span>`;
 
           return `
             <tr>
@@ -2413,7 +2620,7 @@ F|5900000|5350000|4950000</textarea>
                   ${catOptions}
                 </select>
               </td>
-              <td>${r.raw['SEGMENT5'] || ''}</td>
+              <td>${r.seg5 || ''}</td>
               <td title="${r.gldesc.replace(/"/g, '&quot;')}">${r.gldesc}</td>
               <td class="center">${qtyCell}</td>
               <td class="num">${r.acctdr.toLocaleString('id-ID')}</td>
@@ -2428,7 +2635,7 @@ F|5900000|5350000|4950000</textarea>
             const row = state.allRows.find(x => x.id === e.target.dataset.id);
             if (!row) return;
             row.kategori = e.target.value;
-            row.qtyOrang = computeQtyOrang(row.kategori, row.gldesc, row.raw['SEGMENT5'], row.acctdr);
+            row.qtyOrang = computeQtyOrang(row.kategori, row.gldesc, row.seg5, row.acctdr, row.acctcr, row.isReversal);
             renderAll();
           });
         });
@@ -2436,7 +2643,7 @@ F|5900000|5350000|4950000</textarea>
         tbody.querySelectorAll('.qty-input').forEach(inp => {
           inp.addEventListener('change', e => {
             const row = state.allRows.find(x => x.id === e.target.dataset.id);
-            if (!row || row.kategori !== 'GAJI') return;
+            if (!row || row.kategori !== 'GAJI' || row.isReversal || row.acctdr <= 0) return;
             const v = parseInt(e.target.value, 10);
             row.qtyOrang = Number.isFinite(v) && v >= 0 ? v : 0;
             renderAll();
@@ -2445,20 +2652,23 @@ F|5900000|5350000|4950000</textarea>
       }
 
       function buildExportRow(r, includeQty) {
-        const headers = r.headers && r.headers.length > 0 ? r.headers : Object.keys(r.raw);
+        const headers = r.headers && r.headers.length > 0 ? r.headers : Object.keys(r.raw).filter(k => !k.startsWith('__'));
         const out = { CABANG: r.cabang };
         let placedQty = false;
+        const validQty = (r.kategori === 'GAJI' && !r.isReversal && r.acctdr > 0 && r.acctcr <= 0 && r.qtyOrang !== '')
+          ? Number(r.qtyOrang)
+          : '';
 
         headers.forEach(h => {
           out[h] = r.raw[h] ?? '';
-          if (h === 'GLDESC' && includeQty) {
-            out['Qty Orang'] = r.kategori === 'GAJI' ? (r.qtyOrang === '' ? '' : Number(r.qtyOrang)) : '';
+          if (h.trim().toUpperCase() === 'GLDESC' && includeQty) {
+            out['Qty Orang'] = validQty;
             placedQty = true;
           }
         });
 
         if (includeQty && !placedQty) {
-          out['Qty Orang'] = r.kategori === 'GAJI' ? (r.qtyOrang === '' ? '' : Number(r.qtyOrang)) : '';
+          out['Qty Orang'] = validQty;
         }
 
         out['KATEGORI'] = r.kategori;
@@ -2476,7 +2686,7 @@ F|5900000|5350000|4950000</textarea>
         XLSX.utils.book_append_sheet(wb, wsAll, 'GABUNGAN_ALL');
 
         const gajiRows = state.allRows
-          .filter(r => r.kategori === 'GAJI' && !r.isReversal)
+          .filter(r => r.kategori === 'GAJI' && !r.isReversal && r.acctdr > 0 && r.acctcr <= 0)
           .map(r => buildExportRow(r, true));
         const wsGaji = XLSX.utils.json_to_sheet(gajiRows);
         XLSX.utils.book_append_sheet(wb, wsGaji, 'GAJI');
@@ -2488,7 +2698,7 @@ F|5900000|5350000|4950000</textarea>
         for (const file of Array.from(fileList)) {
           const text = await file.text();
           const delim = detectDelimiter(text);
-          const parsed = parseDelimitedText(text, delim);
+          const parsed = parseCsvProper(text, delim);
           const cabang = extractCabangFromFilename(file.name);
 
           const existingIdx = state.csvFiles.findIndex(f => f.name === file.name);
@@ -2534,7 +2744,7 @@ F|5900000|5350000|4950000</textarea>
         if (/\.csv$/i.test(file.name)) {
           const text = await file.text();
           const delim = detectDelimiter(text);
-          const parsed = parseDelimitedText(text, delim);
+          const parsed = parseCsvProper(text, delim);
           parsed.rows.forEach(r => {
             const kode = String(r['KODE/TOKO'] || r['KODE_TOKO'] || r['TOKO'] || '').trim().toUpperCase();
             const nom = parseNum(r['Nominal'] || r['NOMINAL']);
@@ -2587,6 +2797,9 @@ F|5900000|5350000|4950000</textarea>
 
       ['gl2_filterCabang', 'gl2_filterKategori', 'gl2_filterJurnal'].forEach(id => {
         document.getElementById(id).addEventListener('change', renderAll);
+      });
+      document.getElementById('gl2_tolerancePct').addEventListener('change', () => {
+        if (state.csvFiles.length > 0) rebuildDataset();
       });
       document.getElementById('gl2_searchBox').addEventListener('input', renderAll);
       document.getElementById('gl2_btnExport').addEventListener('click', exportToExcel);
