@@ -1,13 +1,10 @@
-const CACHE_NAME = 'app-pwa-cache-v1';
+const CACHE_NAME = 'app-pwa-cache-v2';
 
-// Daftar file inti yang akan disimpan untuk akses offline/cepat
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
-  './manifest.json'
-  // Tambahkan file CSS, JS, atau gambar lokal kamu di sini jika ada, contoh:
-  // './style.css',
-  // './app.js'
+  './manifest.json',
+  './PIK.png'
 ];
 
 // 1. Proses Install: Menyimpan aset ke dalam Cache
